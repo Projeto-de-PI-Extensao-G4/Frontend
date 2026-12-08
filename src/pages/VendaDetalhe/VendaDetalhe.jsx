@@ -27,6 +27,7 @@ const moeda = (v) => Number(v || 0).toLocaleString('pt-BR', { style: 'currency',
 function formatarDataHora(isoString) {
   if (!isoString) return '';
   const d = new Date(isoString);
+  if (Number.isNaN(d.getTime())) return '';
   return `${d.getDate()} ${MESES[d.getMonth()]} ${d.getFullYear()} — ${d.getHours()}h${String(
     d.getMinutes(),
   ).padStart(2, '0')}`;
@@ -35,7 +36,85 @@ function formatarDataHora(isoString) {
 function formatarData(isoString) {
   if (!isoString) return '';
   const d = new Date(isoString);
+  if (Number.isNaN(d.getTime())) return '';
   return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function valorNumerico(...valores) {
+  const valor = valores.find((v) => v !== undefined && v !== null && v !== '');
+  const numero = Number(valor);
+  return Number.isFinite(numero) ? numero : 0;
+}
+
+function textoStatus(valor) {
+  if (typeof valor === 'string') return valor;
+  return valor?.situacao ?? valor?.nome ?? valor?.status ?? '';
+}
+
+function normalizarStatusParcela(parcela) {
+  const bruto = textoStatus(
+    parcela.statusExibicao
+      ?? parcela.statusPagamentoSituacao
+      ?? parcela.statusPagamento
+      ?? parcela.situacaoPagamento
+      ?? parcela.status,
+  ).toUpperCase();
+
+  if (['PAGA', 'PAGO'].includes(bruto) || parcela.dataPagamento) return 'PAGA';
+  if (['CANCELADA', 'CANCELADO'].includes(bruto)) return 'CANCELADA';
+  if (['ABERTA', 'PENDENTE', 'ATRASADA', 'ATRASADO', 'AGUARDANDO'].includes(bruto)) return 'ABERTA';
+  return bruto || 'ABERTA';
+}
+
+// Padroniza aliases usuais do DTO antes de a tela consumir a resposta.
+// Isso tambem permite lidar com a resposta embrulhada em { venda: {...} }.
+function normalizarVendaDetalhe(resposta, idRota) {
+  const dados = resposta?.venda ?? resposta?.data?.venda ?? resposta?.data ?? resposta ?? {};
+  const itensOriginais = dados.itens ?? dados.itensVenda ?? dados.produtos ?? [];
+  const parcelasOriginais = dados.parcelas ?? dados.parcelamentos ?? dados.parcelamento ?? [];
+  const itens = Array.isArray(itensOriginais) ? itensOriginais : [];
+  const parcelas = (Array.isArray(parcelasOriginais) ? parcelasOriginais : []).map((p) => ({
+    ...p,
+    id: p.id ?? p.parcelaId ?? p.idParcela,
+    numeroParcela: p.numeroParcela ?? p.numero ?? p.parcela,
+    valorParcela: valorNumerico(p.valorParcela, p.valor, p.valorTotal),
+    dataVencimento: p.dataVencimento ?? p.vencimento,
+    dataPagamento: p.dataPagamento ?? p.pagoEm,
+    formaPagamentoNome: p.formaPagamentoNome ?? p.formaPagamento?.nome ?? (typeof p.formaPagamento === 'string' ? p.formaPagamento : ''),
+    statusExibicao: normalizarStatusParcela(p),
+  }));
+
+  const statusVenda = textoStatus(
+    dados.statusVendaSituacao ?? dados.statusVenda ?? dados.situacaoVenda ?? dados.status,
+  );
+  const valorTotal = valorNumerico(dados.valorTotal, dados.totalLiquido, dados.valorVenda, dados.total, dados.valor);
+  const valorPagoInformado = dados.valorPago ?? dados.totalPago;
+  const valorPago = valorPagoInformado == null
+    ? parcelas.filter((p) => p.statusExibicao === 'PAGA').reduce((soma, p) => soma + p.valorParcela, 0)
+    : valorNumerico(valorPagoInformado);
+  const valorRestante = dados.valorRestante ?? dados.saldoRestante;
+
+  return {
+    ...dados,
+    id: dados.id ?? dados.vendaId ?? dados.idVenda ?? Number(idRota),
+    clienteNome: dados.clienteNome ?? dados.nomeCliente ?? dados.cliente?.nomeCompleto ?? dados.cliente?.nome ?? '',
+    dataVenda: dados.dataVenda ?? dados.dataCriacao ?? dados.createdAt ?? dados.data,
+    valorTotal,
+    statusVendaSituacao: statusVenda,
+    qtdParcelas: dados.qtdParcelas ?? dados.quantidadeParcelas ?? parcelas.length,
+    valorPago,
+    valorRestante: valorRestante == null ? Math.max(valorTotal - valorPago, 0) : valorNumerico(valorRestante),
+    motivoCancelamento: dados.motivoCancelamento ?? dados.motivoCancelamentoVenda ?? '',
+    itens: itens.map((item) => ({
+      ...item,
+      id: item.id ?? item.itemVendaId ?? item.idItem,
+      produtoNome: item.produtoNome ?? item.nomeProduto ?? item.produto?.nome ?? item.nome ?? '',
+      quantidade: valorNumerico(item.quantidade, item.qtd),
+      precoUnitario: valorNumerico(item.precoUnitario, item.preco, item.valorUnitario),
+      subtotal: valorNumerico(item.subtotal, item.valorSubtotal),
+    })),
+    parcelas,
+  };
 }
 
 export default function VendaDetalhe() {
@@ -43,24 +122,37 @@ export default function VendaDetalhe() {
   const [venda, setVenda] = useState(null);
   const [carregando, setCarregando] = useState(true);
   const [erro, setErro] = useState('');
-  
+
   const [folha, setFolha] = useState(null); // { tipo: 'pagar' | 'quitar' | 'cancelar' | 'comprovante', parcelaId? }
   const [copiado, setCopiado] = useState(false);
   const [gerandoPdf, setGerandoPdf] = useState(false);
 
   const carregarVenda = async () => {
+    if (!id || !/^\d+$/.test(id)) {
+      setVenda(null);
+      setErro('Identificador da venda inválido. Volte ao histórico e selecione uma venda novamente.');
+      setCarregando(false);
+      return;
+    }
+
     try {
+      setErro('');
       const data = await buscarVenda(id);
-      setVenda(data);
+      setVenda(normalizarVendaDetalhe(data, id));
     } catch (err) {
-      setErro('Erro ao carregar os detalhes da venda.');
+      console.error(`Erro ao carregar venda ${id}:`, err);
+      setVenda(null);
+      setErro(err?.response?.data?.mensagem || 'Erro ao carregar os detalhes da venda.');
     } finally {
       setCarregando(false);
     }
   };
 
   useEffect(() => {
+    setCarregando(true);
     carregarVenda();
+    // carregarVenda depende somente do id da rota.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
   const fecharFolha = () => setFolha(null);
@@ -127,14 +219,14 @@ export default function VendaDetalhe() {
   if (erro || !venda) {
     return (
       <AppLayout cabecalho={{ titulo: 'Venda', esquerda: 'voltar' }} semBarra>
-        <p className="texto-apoio" style={{padding: '20px', color: 'red'}}>{erro}</p>
+        <p className="texto-apoio" style={{padding: '20px', color: 'red'}}>{erro || 'Venda não encontrada.'}</p>
       </AppLayout>
     );
   }
 
   const cancelada = venda.statusVendaSituacao === 'CANCELADA';
   const parcelas = venda.parcelas || [];
-  const pagas = parcelas.filter(p => p.statusExibicao === 'PAGA').length;
+  const pagas = parcelas.filter((p) => p.statusExibicao === 'PAGA').length;
   const saldo = venda.valorRestante || 0;
 
   return (
@@ -179,14 +271,15 @@ export default function VendaDetalhe() {
             <strong className={styles.blocoValor}>{moeda(venda.valorTotal)}</strong>
           </div>
           <ul className={styles.itens}>
-            {venda.itens?.map((i) => (
-              <li key={i.id} className={styles.item}>
+            {venda.itens?.map((i, index) => (
+              <li key={i.id ?? `${i.produtoNome}-${index}`} className={styles.item}>
                 <span className={styles.itemNome}>
                   {i.quantidade}x {i.produtoNome}
                 </span>
                 <span className={styles.itemValor}>{moeda(i.subtotal || (i.quantidade * i.precoUnitario))}</span>
               </li>
             ))}
+            {venda.itens?.length === 0 && <li className="texto-apoio">Nenhum produto associado a esta venda.</li>}
           </ul>
         </section>
 
@@ -199,7 +292,7 @@ export default function VendaDetalhe() {
           </div>
 
           <ul className={styles.parcelas}>
-            {parcelas.map((p) => {
+            {parcelas.map((p, index) => {
               const paga = p.statusExibicao === 'PAGA';
               const aberta = p.statusExibicao === 'ABERTA';
 
@@ -213,7 +306,7 @@ export default function VendaDetalhe() {
               }
 
               return (
-                <li key={p.id} className={`${styles.parcela} ${paga ? styles.parcelaPaga : ''}`}>
+                <li key={p.id ?? `${p.numeroParcela}-${index}`} className={`${styles.parcela} ${paga ? styles.parcelaPaga : ''}`}>
                   <div className={styles.parcelaEsquerda}>
                     <img src={iconeStatus} width={24} height={24} alt="" className={iconeClasse} />
                     <div className={styles.parcelaInfo}>
@@ -232,7 +325,7 @@ export default function VendaDetalhe() {
                         type="button"
                         className={styles.botaoRegistrarPagamento}
                         aria-label={paga ? 'Pagamento já registrado' : `Registrar pagamento parcela ${p.numeroParcela}`}
-                        disabled={!aberta}
+                        disabled={!aberta || p.id == null}
                         onClick={() => setFolha({ tipo: 'pagar', parcelaId: p.id })}
                       >
                         <img
